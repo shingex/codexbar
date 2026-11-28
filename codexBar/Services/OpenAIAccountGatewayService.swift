@@ -570,6 +570,13 @@ enum OpenAIAccountGatewayRouteTarget: Equatable {
         var apiKey: String
         var modelID: String
         var thirdPartyModelProvider: CodexBarThirdPartyModelProvider?
+
+        func outboundBody(_ body: Data) throws -> Data {
+            guard thirdPartyModelProvider == .openCode || CodexBarOpenCodePlan.inferred(from: baseURL) != nil else {
+                return body
+            }
+            return try OpenCodeRequestBody.prepare(body)
+        }
     }
 
     struct OpenRouter: Equatable {
@@ -2965,17 +2972,29 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         route: OpenAIAccountGatewayResponsesRoute,
         target: OpenAIAccountGatewayRouteTarget.CompatibleProvider
     ) async throws -> (response: HTTPURLResponse, bytes: AsyncThrowingStream<Data, Error>) {
+        do {
+            return try await self.sendProviderResponses(body: body, inboundHeaders: inboundHeaders, route: route, target: target)
+        } catch is OpenCodeRequestBody.TooLarge {
+            let data = Data(#"{"error":{"code":"request_too_large","message":"OpenCode request exceeds 16 MB. Compact the conversation or reduce attachments before retrying."}}"#.utf8)
+            return (self.makeSyntheticHTTPResponse(statusCode: 413, contentType: "application/json"), self.singleChunkStream(data))
+        }
+    }
+
+    private func sendProviderResponses(
+        body: Data,
+        inboundHeaders: [String: String],
+        route: OpenAIAccountGatewayResponsesRoute,
+        target: OpenAIAccountGatewayRouteTarget.CompatibleProvider
+    ) async throws -> (response: HTTPURLResponse, bytes: AsyncThrowingStream<Data, Error>) {
         let body = try ToolHistoryCompatibility.normalize(body)
         if let thirdPartyProvider = target.thirdPartyModelProvider {
+            if let object = self.thirdPartyCompactionRequestObject(from: body, route: route) {
+                return try await self.proxyThirdPartyCompaction(
+                    requestObject: object, route: route, inboundHeaders: inboundHeaders,
+                    target: target, thirdPartyProvider: thirdPartyProvider
+                )
+            }
             if thirdPartyProvider == .openCode, route == .responses {
-                if let compactionObject = self.thirdPartyCompactionRequestObject(from: body) {
-                    return try await self.proxyThirdPartyCompaction(
-                        requestObject: compactionObject,
-                        inboundHeaders: inboundHeaders,
-                        target: target,
-                        thirdPartyProvider: thirdPartyProvider
-                    )
-                }
                 return try await self.proxyOpenCodeResponsesNative(
                     body: body,
                     inboundHeaders: inboundHeaders,
@@ -2991,11 +3010,11 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
             )
         }
 
-        let normalizedBody = self.normalizeProviderRequestBody(
+        let normalizedBody = try target.outboundBody(self.normalizeProviderRequestBody(
             body,
             route: route,
             selectedModelID: target.modelID
-        )
+        ))
         var upstreamRequest = URLRequest(url: try self.providerResponsesURL(baseURL: target.baseURL, route: route))
         upstreamRequest.httpMethod = "POST"
         upstreamRequest.httpBody = normalizedBody
@@ -3032,23 +3051,13 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         target: OpenAIAccountGatewayRouteTarget.CompatibleProvider,
         thirdPartyProvider: CodexBarThirdPartyModelProvider
     ) async throws -> (response: HTTPURLResponse, bytes: AsyncThrowingStream<Data, Error>) {
-        if route == .responses,
-           let compactionObject = self.thirdPartyCompactionRequestObject(from: body) {
-            return try await self.proxyThirdPartyCompaction(
-                requestObject: compactionObject,
-                inboundHeaders: inboundHeaders,
-                target: target,
-                thirdPartyProvider: thirdPartyProvider
-            )
-        }
-
         let codexVisibleModelID = self.requestModelID(from: body) ?? target.modelID
-        let normalizedBody = self.normalizeThirdPartyChatRequestBody(
+        let normalizedBody = try target.outboundBody(self.normalizeThirdPartyChatRequestBody(
             body,
             route: route,
             selectedModelID: target.modelID,
             thirdPartyProvider: thirdPartyProvider
-        )
+        ))
         var upstreamRequest = URLRequest(url: try self.thirdPartyChatCompletionsURL(baseURL: target.baseURL))
         upstreamRequest.httpMethod = "POST"
         upstreamRequest.httpBody = normalizedBody
@@ -3125,18 +3134,9 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         inboundHeaders: [String: String],
         target: OpenAIAccountGatewayRouteTarget.CompatibleProvider
     ) async throws -> (response: HTTPURLResponse, bytes: AsyncThrowingStream<Data, Error>) {
-        let normalizedBody = self.normalizeOpenCodeResponsesBody(body, modelID: target.modelID)
+        let normalizedBody = try target.outboundBody(self.normalizeOpenCodeResponsesBody(body, modelID: target.modelID))
         var upstreamRequest = URLRequest(url: try self.providerResponsesURL(baseURL: target.baseURL, route: .responses))
         upstreamRequest.httpMethod = "POST"
-        upstreamRequest.httpBody = normalizedBody
-        let mutableRequest = (upstreamRequest as NSURLRequest).mutableCopy() as! NSMutableURLRequest
-        URLProtocol.setProperty(
-            normalizedBody,
-            forKey: Self.mockRequestBodyPropertyKey,
-            in: mutableRequest
-        )
-        upstreamRequest = mutableRequest as URLRequest
-
         for (name, value) in inboundHeaders {
             switch name {
             case "host", "content-length", "authorization", "chatgpt-account-id",
@@ -3156,26 +3156,49 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
             upstreamRequest.setValue(sessionID, forHTTPHeaderField: "x-opencode-session")
         }
 
-        let stream = try await self.httpStreamingClient.stream(
-            for: upstreamRequest,
-            transportConfigurationOverride: self.routeTargetPOSTTransportConfigurationOverride(route: .responses)
-        )
-        guard stream.response.statusCode != 404, stream.response.statusCode != 405 else {
-            return try await self.proxyThirdPartyChatCompletions(
-                body: body,
-                inboundHeaders: inboundHeaders,
-                route: .responses,
-                target: target,
-                thirdPartyProvider: .openCode
+        var wireBody = normalizedBody
+        var triedRepair = false
+        while true {
+            let mutable = (upstreamRequest as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+            mutable.httpBody = wireBody
+            URLProtocol.setProperty(wireBody, forKey: Self.mockRequestBodyPropertyKey, in: mutable)
+            let stream = try await self.httpStreamingClient.stream(
+                for: mutable as URLRequest,
+                transportConfigurationOverride: self.routeTargetPOSTTransportConfigurationOverride(route: .responses)
             )
+            switch stream.response.statusCode {
+            case 404, 405:
+                return try await self.proxyThirdPartyChatCompletions(
+                    body: body, inboundHeaders: inboundHeaders, route: .responses,
+                    target: target, thirdPartyProvider: .openCode
+                )
+            case 422:
+                let errorBody = try await self.readAllBytes(from: stream.chunks)
+                guard let json = (try? JSONSerialization.jsonObject(with: errorBody)) as? [String: Any],
+                      let error = json["error"] as? [String: Any],
+                      error["message"] as? String == "Upstream request failed: [invalid_request_error] Input should be a valid string" else {
+                    return (stream.response, self.singleChunkStream(errorBody))
+                }
+                if !triedRepair, GatewayCapacityRetryPolicy.requestBudget?.hasRemaining != false,
+                   let repaired = try OpenCodeRequestBody.repairingToolOutputs(wireBody) {
+                    try Task.checkCancellation()
+                    triedRepair = true
+                    wireBody = repaired
+                    continue
+                }
+                // Codex reconnects on 422, even after an explicit schema rejection.
+                let terminal = HTTPURLResponse(url: upstreamRequest.url!, statusCode: 400, httpVersion: "HTTP/1.1",
+                    headerFields: stream.response.allHeaderFields as? [String: String])!
+                return (terminal, self.singleChunkStream(errorBody))
+            default:
+                if (200...299).contains(stream.response.statusCode),
+                   stream.response.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/event-stream") == true {
+                    return (stream.response, OpenCodeResponsesStream.forward(stream.chunks))
+                }
+                return (stream.response, stream.chunks)
+            }
         }
-        return (
-            stream.response,
-            stream.chunks
-        )
     }
-
-
 
     private func normalizeOpenCodeResponsesBody(_ body: Data, modelID: String) -> Data {
         guard var object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
@@ -3185,16 +3208,24 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         object["model"] = modelID
         object["stream"] = true
         object["store"] = false
+        if modelID == "deepseek-v4.1-flash", var tools = object["tools"] as? [[String: Any]],
+           let index = tools.firstIndex(where: { $0["name"] as? String == "apply_patch" && $0["type"] as? String == "custom" }) {
+            let description = tools[index]["description"] as? String ?? ""
+            let guidance = "For large edits, submit one small, self-contained patch per turn and wait for its tool result before writing the next section. Aim for at most 100 changed lines per call."
+            tools[index]["description"] = description.isEmpty ? guidance : description + "\n\n" + guidance
+            object["tools"] = tools
+        }
         object.removeValue(forKey: "previous_response_id")
         object.removeValue(forKey: "access_programs")
         object.removeValue(forKey: "stream_options")
         object.removeValue(forKey: "prompt_cache_key")
         object.removeValue(forKey: "client_metadata")
 
-        if var input = object["input"] as? [[String: Any]] {
+        if let rawInput = object["input"] as? [Any] {
+            let retained = self.thirdPartyHistoryAfterCompaction(rawInput)
             var summaries: [String] = []
-            input = input.compactMap { item in
-                guard let type = item["type"] as? String else { return item }
+            let input: [Any] = retained.compactMap { value in
+                guard let item = value as? [String: Any], let type = item["type"] as? String else { return value }
                 if type == "compaction_trigger" {
                     return nil
                 }
@@ -3238,7 +3269,7 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
     Preserve specific names and values instead of generic descriptions.
     """
 
-    private func thirdPartyCompactionRequestObject(from body: Data) -> [String: Any]? {
+    private func thirdPartyCompactionRequestObject(from body: Data, route: OpenAIAccountGatewayResponsesRoute) -> [String: Any]? {
         guard let raw = try? JSONSerialization.jsonObject(with: body) else { return nil }
         let object: [String: Any]
         if let dictionary = raw as? [String: Any] {
@@ -3248,6 +3279,7 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         } else {
             return nil
         }
+        if route == .compact, object["input"] != nil { return object }
         guard let input = object["input"] as? [Any],
               input.contains(where: {
                   ($0 as? [String: Any])?["type"] as? String == "compaction_trigger"
@@ -3259,16 +3291,25 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
 
     private func proxyThirdPartyCompaction(
         requestObject: [String: Any],
+        route: OpenAIAccountGatewayResponsesRoute,
         inboundHeaders: [String: String],
         target: OpenAIAccountGatewayRouteTarget.CompatibleProvider,
         thirdPartyProvider: CodexBarThirdPartyModelProvider
     ) async throws -> (response: HTTPURLResponse, bytes: AsyncThrowingStream<Data, Error>) {
-        let summary = try await self.thirdPartyCompactionSummary(
-            requestObject: requestObject,
-            inboundHeaders: inboundHeaders,
-            target: target,
-            thirdPartyProvider: thirdPartyProvider
-        )
+        let summary: String
+        do {
+            summary = try await self.thirdPartyCompactionSummary(
+                requestObject: requestObject, route: route, inboundHeaders: inboundHeaders,
+                target: target, thirdPartyProvider: thirdPartyProvider
+            )
+        } catch is OpenCodeRequestBody.TooLarge {
+            summary = self.thirdPartyFallbackCompactionSummary(from: requestObject)
+        } catch let failure as CompactionUpstreamError {
+            guard failure.isContextOverflow else {
+                return (failure.response, self.singleChunkStream(failure.body))
+            }
+            summary = self.thirdPartyFallbackCompactionSummary(from: requestObject)
+        }
         let encodedSummary = Data(summary.utf8).base64EncodedString()
         let item: [String: Any] = [
             "id": "cmp_codexbar_\(UUID().uuidString)",
@@ -3277,6 +3318,16 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         ]
         let responseID = "resp_codexbar_\(UUID().uuidString)"
         let createdAt = Int(Date().timeIntervalSince1970)
+        if route == .compact {
+            let result: [String: Any] = [
+                "id": responseID, "object": "response.compaction", "created_at": createdAt,
+                "output": [item],
+            ]
+            return (
+                self.makeSyntheticHTTPResponse(statusCode: 200, contentType: "application/json"),
+                self.singleChunkStream(try JSONSerialization.data(withJSONObject: result))
+            )
+        }
         var createdResponse: [String: Any] = [
             "id": responseID,
             "object": "response",
@@ -3316,11 +3367,11 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
 
     private func thirdPartyCompactionSummary(
         requestObject: [String: Any],
+        route: OpenAIAccountGatewayResponsesRoute,
         inboundHeaders: [String: String],
         target: OpenAIAccountGatewayRouteTarget.CompatibleProvider,
         thirdPartyProvider: CodexBarThirdPartyModelProvider
     ) async throws -> String {
-        let fallback = self.thirdPartyFallbackCompactionSummary(from: requestObject)
         var messages = self.thirdPartyChatMessages(from: requestObject)
         let recentTranscript = self.thirdPartyCompactionTranscript(messages: messages)
         messages.append([
@@ -3339,19 +3390,22 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         case .mimo:
             chat["max_completion_tokens"] = 6144
         }
-        guard let body = try? JSONSerialization.data(withJSONObject: chat),
-              let data = try await self.sendThirdPartyCompactionRequestWithTimeout(
-                  body: body,
-                  inboundHeaders: inboundHeaders,
-                  target: target,
-                  thirdPartyProvider: thirdPartyProvider
-              ),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let body = try JSONSerialization.data(withJSONObject: chat)
+        let data: Data?
+        if route == .compact {
+            data = try await self.sendThirdPartyCompactionRequest(body: body, route: route, inboundHeaders: inboundHeaders,
+                target: target, thirdPartyProvider: thirdPartyProvider)
+        } else {
+            data = try await self.sendThirdPartyCompactionRequestWithTimeout(body: body, inboundHeaders: inboundHeaders,
+                target: target, thirdPartyProvider: thirdPartyProvider)
+        }
+        guard let data, let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
               let summary = message["content"] as? String,
               summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
-            return fallback
+            if route == .compact { throw URLError(.cannotParseResponse) }
+            return self.thirdPartyFallbackCompactionSummary(from: requestObject)
         }
         guard recentTranscript.isEmpty == false else { return summary }
         return summary + "\n\n## Recent transcript (verbatim, most recent last)\n" + recentTranscript
@@ -3389,13 +3443,28 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         return String(rendered.suffix(limit))
     }
 
+    private struct CompactionUpstreamError: Error {
+        let response: HTTPURLResponse
+        let body: Data
+
+        var isContextOverflow: Bool {
+            guard [400, 413, 422].contains(response.statusCode),
+                  let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+                  let error = json["error"] as? [String: Any] else { return false }
+            let codes = ["context_length_exceeded", "context_window_exceeded"]
+            if [error["code"], error["type"]].contains(where: { codes.contains($0 as? String ?? "") }) { return true }
+            let message = (error["message"] as? String)?.lowercased() ?? ""
+            return message.contains("maximum context length") || message.contains("context window exceeded")
+        }
+    }
+
     private func sendThirdPartyCompactionRequestWithTimeout(
         body: Data, inboundHeaders: [String: String], target: OpenAIAccountGatewayRouteTarget.CompatibleProvider,
         thirdPartyProvider: CodexBarThirdPartyModelProvider
     ) async throws -> Data? {
         try await withThrowingTaskGroup(of: Data?.self) { group in
             group.addTask {
-                try await self.sendThirdPartyCompactionRequest(body: body, inboundHeaders: inboundHeaders,
+                try await self.sendThirdPartyCompactionRequest(body: body, route: .responses, inboundHeaders: inboundHeaders,
                     target: target, thirdPartyProvider: thirdPartyProvider)
             }
             group.addTask { try await Task.sleep(nanoseconds: 60_000_000_000); return nil }
@@ -3413,10 +3482,12 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
 
     private func sendThirdPartyCompactionRequest(
         body: Data,
+        route: OpenAIAccountGatewayResponsesRoute,
         inboundHeaders: [String: String],
         target: OpenAIAccountGatewayRouteTarget.CompatibleProvider,
         thirdPartyProvider: CodexBarThirdPartyModelProvider
     ) async throws -> Data? {
+        let body = try target.outboundBody(body)
         var upstreamRequest = URLRequest(url: try self.thirdPartyChatCompletionsURL(baseURL: target.baseURL))
         upstreamRequest.httpMethod = "POST"
         upstreamRequest.httpBody = body
@@ -3447,23 +3518,30 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         }
         let stream = try await self.httpStreamingClient.stream(
             for: upstreamRequest,
-            transportConfigurationOverride: self.routeTargetPOSTTransportConfigurationOverride(route: .responses)
+            transportConfigurationOverride: self.routeTargetPOSTTransportConfigurationOverride(route: route)
         )
         let data = try await self.readAllBytes(from: stream.chunks)
         if GatewayCapacityRetryPolicy.isCapacityBody(data, statusCode: stream.response.statusCode) {
             throw GatewayCapacityRejection(response: stream.response, body: data)
         }
-        guard (200...299).contains(stream.response.statusCode) else { return nil }
+        guard (200...299).contains(stream.response.statusCode) else {
+            throw CompactionUpstreamError(response: stream.response, body: data)
+        }
         return data
     }
 
     private func thirdPartyFallbackCompactionSummary(from requestObject: [String: Any]) -> String {
         let messages = self.thirdPartyChatMessages(from: requestObject)
         let transcript = self.thirdPartyCompactionTranscript(messages: messages, limit: 12_000)
-        return """
-        Earlier conversation summary (automatically truncated; use the transcript below to resume):
-        \(transcript)
-        """
+        let priorSummary = messages.compactMap { $0["content"] as? String }
+            .last { $0.hasPrefix("Earlier conversation summary (authoritative continuation state") }
+        let firstUserMessage = messages.first { $0["role"] as? String == "user" }?["content"] as? String
+        let anchors = [priorSummary, firstUserMessage].compactMap { text -> String? in
+            guard let text, !text.isEmpty, !transcript.contains(text) else { return nil }
+            return String(text.prefix(2_000))
+        }
+        return (["Earlier conversation summary (automatically truncated; use the transcript below to resume):"]
+            + anchors + [transcript]).joined(separator: "\n\n")
     }
 
     private func proxyOpenRouterPOSTResponses(
@@ -4158,6 +4236,24 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         return messages
     }
 
+    // Codex can retain user messages (including attachments) ahead of our checkpoint.
+    // Replay its summary and subsequent turns, keeping the active system/developer instructions.
+    private func thirdPartyHistoryAfterCompaction(_ items: [Any]) -> [Any] {
+        guard let index = items.lastIndex(where: { value in
+            guard let item = value as? [String: Any], item["type"] as? String == "compaction",
+                  (item["id"] as? String)?.hasPrefix("cmp_codexbar_") == true,
+                  let encoded = item["encrypted_content"] as? String,
+                  let data = Data(base64Encoded: encoded),
+                  let summary = String(data: data, encoding: .utf8) else { return false }
+            return !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { return items }
+        let instructions = items[..<index].filter {
+            let role = ($0 as? [String: Any])?["role"] as? String
+            return role == "system" || role == "developer"
+        }
+        return instructions + items[index...]
+    }
+
     private func thirdPartyChatMessages(fromInput input: Any) -> [[String: Any]] {
         if let text = input as? String {
             return [["role": "user", "content": text]]
@@ -4178,7 +4274,7 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
             pendingToolCalls.removeAll()
         }
 
-        for item in items {
+        for item in self.thirdPartyHistoryAfterCompaction(items) {
             guard let dictionary = item as? [String: Any] else {
                 flushPendingToolCalls()
                 if let content = self.thirdPartyTextContent(from: item), content.isEmpty == false {

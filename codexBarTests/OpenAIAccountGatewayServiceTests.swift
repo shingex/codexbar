@@ -1421,17 +1421,17 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
                 url: request.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": "text/event-stream"]
             )!
             return (
                 response,
-                Data(#"{"id":"chatcmpl_ds","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#.utf8)
+                Data(("data: " + #"{"id":"chatcmpl_ds","choices":[{"delta":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"# + "\n\ndata: [DONE]\n\n").utf8)
             )
         }
 
         let response = try await self.postToGateway(
             service: service,
-            path: "/v1/responses/compact",
+            path: "/v1/responses",
             stickyKey: "deepseek-third-party",
             body: #"{"model":"gpt-5.4","input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}],"max_output_tokens":123,"reasoning":{"effort":"xhigh"},"tools":[{"type":"function","name":"lookup","description":"Lookup","parameters":{"type":"object"}}],"tool_choice":"auto"}"#,
             authorizationBearer: "access-oauth"
@@ -1442,7 +1442,7 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         XCTAssertEqual(observedAuthorization, "Bearer sk-deepseek")
         XCTAssertNil(observedAPIKey)
         XCTAssertEqual(observedBody?["model"] as? String, "deepseek-v4-pro")
-        XCTAssertEqual(observedBody?["stream"] as? Bool, false)
+        XCTAssertEqual(observedBody?["stream"] as? Bool, true)
         XCTAssertEqual(observedBody?["max_tokens"] as? Int, 123)
         XCTAssertEqual(observedBody?["reasoning_effort"] as? String, "max")
         XCTAssertEqual((observedBody?["thinking"] as? [String: Any])?["type"] as? String, "enabled")
@@ -1452,10 +1452,7 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         XCTAssertEqual(messages.dropFirst().first?["content"] as? String, "hello")
         let tools = try XCTUnwrap(observedBody?["tools"] as? [[String: Any]])
         XCTAssertEqual((tools.first?["function"] as? [String: Any])?["name"] as? String, "lookup")
-        let responseObject = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(response.body.utf8)) as? [String: Any]
-        )
-        XCTAssertEqual(responseObject["model"] as? String, "gpt-5.4")
+        XCTAssertTrue(response.body.contains(#""model":"gpt-5.4""#))
         XCTAssertTrue(response.body.contains(#""output_text":"ok""#))
     }
 
@@ -1545,17 +1542,17 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
                 url: request.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": "text/event-stream"]
             )!
             return (
                 response,
-                Data(#"{"id":"chatcmpl_ds","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#.utf8)
+                Data(("data: " + #"{"id":"chatcmpl_ds","choices":[{"delta":{"role":"assistant","content":"ok"}}]}"# + "\n\ndata: [DONE]\n\n").utf8)
             )
         }
 
         let response = try await self.postToGateway(
             service: service,
-            path: "/v1/responses/compact",
+            path: "/v1/responses",
             stickyKey: "deepseek-developer-context",
             body: #"{"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Deepseek，只回复ok"}]}]}"#
         )
@@ -1599,17 +1596,17 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
                 url: request.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": "text/event-stream"]
             )!
             return (
                 response,
-                Data(#"{"id":"chatcmpl_ds","choices":[{"message":{"role":"assistant","content":"这是一个 Electron 项目。"}}]}"#.utf8)
+                Data(("data: " + #"{"id":"chatcmpl_ds","choices":[{"delta":{"role":"assistant","content":"这是一个 Electron 项目。"}}]}"# + "\n\ndata: [DONE]\n\n").utf8)
             )
         }
 
         let response = try await self.postToGateway(
             service: service,
-            path: "/v1/responses/compact",
+            path: "/v1/responses",
             stickyKey: "deepseek-parallel-tools",
             body: #"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你能理解这个项目吗？"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"让我先快速了解一下这个项目的结构。"}]},{"type":"function_call","call_id":"call_ls","name":"exec_command","arguments":"{\"cmd\":\"ls -la\"}"},{"type":"function_call","call_id":"call_readme","name":"exec_command","arguments":"{\"cmd\":\"head -60 README.md\"}"},{"type":"function_call","call_id":"call_pkg","name":"exec_command","arguments":"{\"cmd\":\"cat package.json\"}"},{"type":"function_call_output","call_id":"call_ls","output":"Output:\nREADME.md\npackage.json\napp/"},{"type":"function_call_output","call_id":"call_readme","output":"Output:\n# Stretchly\nThe break time reminder app"},{"type":"function_call_output","call_id":"call_pkg","output":"Output:\n{\"name\":\"Stretchly\",\"main\":\"app/main.js\",\"type\":\"module\"}"}]}"#
         )
@@ -1659,17 +1656,17 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
                 url: request.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": "text/event-stream"]
             )!
             return (
                 response,
-                Data(#"{"id":"chatcmpl_ds","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#.utf8)
+                Data(("data: " + #"{"id":"chatcmpl_ds","choices":[{"delta":{"role":"assistant","content":"ok"}}]}"# + "\n\ndata: [DONE]\n\n").utf8)
             )
         }
 
         let response = try await self.postToGateway(
             service: service,
-            path: "/v1/responses/compact",
+            path: "/v1/responses",
             stickyKey: "deepseek-context-records",
             body: #"{"input":[{"type":"function_call","call_id":"call_ls","name":"exec_command","arguments":"{}"},{"type":"function_call_output","id":"fco_page","name":"codex_apps_open_page","namespace":"agent","output":"{\"page_id\":null}"},{"type":"function_call_output","call_id":"call_ls","output":"README.md"}]}"#
         )
@@ -1718,17 +1715,17 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
                 url: request.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": "text/event-stream"]
             )!
             return (
                 response,
-                Data(#"{"id":"chatcmpl_mimo","choices":[{"message":{"role":"assistant","content":"done"}}]}"#.utf8)
+                Data(("data: " + #"{"id":"chatcmpl_mimo","choices":[{"delta":{"role":"assistant","content":"done"}}]}"# + "\n\ndata: [DONE]\n\n").utf8)
             )
         }
 
         let response = try await self.postToGateway(
             service: service,
-            path: "/v1/responses/compact",
+            path: "/v1/responses",
             stickyKey: "mimo-third-party",
             body: #"{"input":"summarize","max_output_tokens":456}"#
         )
@@ -1783,17 +1780,17 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
                 url: request.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": "text/event-stream"]
             )!
             return (
                 response,
-                Data(#"{"id":"chatcmpl_custom","choices":[{"message":{"role":"assistant","content":"custom ok"}}]}"#.utf8)
+                Data(("data: " + #"{"id":"chatcmpl_custom","choices":[{"delta":{"role":"assistant","content":"custom ok"}}]}"# + "\n\ndata: [DONE]\n\n").utf8)
             )
         }
 
         let response = try await self.postToGateway(
             service: service,
-            path: "/v1/responses/compact",
+            path: "/v1/responses",
             stickyKey: "custom-third-party",
             body: #"{"input":"ping","max_output_tokens":321,"reasoning":{"effort":"high"}}"#
         )
@@ -2144,7 +2141,7 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
             service: service,
             path: "/v1/responses",
             stickyKey: "opencode-native-session",
-            body: #"{"model":"gpt-6.1-sol","input":"hi","stream":true,"access_programs":{"cyber":true},"stream_options":{"include_usage":true},"prompt_cache_key":"thread-1","client_metadata":{"thread_id":"thread-1"}}"#
+            body: #"{"model":"gpt-6.1-sol","input":"hi","tools":[{"type":"custom","name":"apply_patch","description":"Original syntax.","format":{"type":"text"}}],"stream":true,"access_programs":{"cyber":true},"stream_options":{"include_usage":true},"prompt_cache_key":"thread-1","client_metadata":{"thread_id":"thread-1"}}"#
         )
 
         XCTAssertEqual(response.statusCode, 200)
@@ -2157,9 +2154,70 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         XCTAssertNil(capturedBody?["stream_options"])
         XCTAssertNil(capturedBody?["prompt_cache_key"])
         XCTAssertNil(capturedBody?["client_metadata"])
+        let patch = try XCTUnwrap((capturedBody?["tools"] as? [[String: Any]])?.first)
+        XCTAssertTrue((patch["description"] as? String)?.hasPrefix("Original syntax.") == true)
+        XCTAssertTrue((patch["description"] as? String)?.contains("one small, self-contained patch per turn") == true)
+        XCTAssertEqual(patch["format"] as? [String: String], ["type": "text"])
         XCTAssertEqual(capturedHeaders["Authorization"], "Bearer oc-secret")
         XCTAssertEqual(capturedHeaders["session_id"], "opencode-native-session")
         XCTAssertEqual(capturedHeaders["x-opencode-session"], "opencode-native-session")
+    }
+
+    func testOpenCodeStringValidationRepairsOnceOrReturnsTerminalError() async throws {
+        let service = self.makeService()
+        service.updateState(accounts: [], accountUsageMode: .switchAccount, routeTarget: .compatibleProvider(
+            .init(providerID: "oc", providerLabel: "OC", baseURL: "https://example.invalid/v1",
+                  accountID: "acct", apiKey: "test", modelID: "deepseek-v4.1-flash", thirdPartyModelProvider: .openCode)
+        ))
+        let error = #"{"error":{"code":"server_error","message":"Upstream request failed: [invalid_request_error] Input should be a valid string"}}"#
+        let history = #"{"input":[{"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":[{"type":"input_text","text":"caption"},{"type":"input_image","image_url":"https://example.invalid/image.png"}]},{"type":"message","role":"user","content":"continue"}]}"#
+        for (outcome, expectedCount, expectedStatus) in [("recover", 2, 200), ("repeat", 2, 400), ("plain", 1, 400), ("other", 1, 422)] {
+            var count = 0
+            MockURLProtocol.handler = { request in
+                count += 1
+                if count == 2 {
+                    let bytes = try XCTUnwrap(URLProtocol.property(forKey: OpenAIAccountGatewayService.mockRequestBodyPropertyKey, in: request) as? Data)
+                    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                    let input = try XCTUnwrap(object["input"] as? [[String: Any]])
+                    XCTAssertEqual(input.count, 4)
+                    XCTAssertEqual(input[1]["call_id"] as? String, "call_a")
+                    XCTAssertTrue((input[1]["output"] as? String)?.contains("caption") == true)
+                    let parts = try XCTUnwrap(input[2]["content"] as? [[String: String]])
+                    XCTAssertEqual(parts.last?["image_url"], "https://example.invalid/image.png")
+                    XCTAssertEqual(input[3]["content"] as? String, "continue")
+                }
+                let success = outcome == "recover" && count == 2
+                let response = HTTPURLResponse(url: request.url!, statusCode: success ? 200 : 422, httpVersion: "HTTP/1.1",
+                    headerFields: ["content-type": success ? "text/event-stream" : "application/json", "cf-ray": "test-ray"])!
+                let data = success ? "data: [DONE]\n\n" : (outcome == "other" ? #"{"error":{"message":"other"}}"# : error)
+                return (response, Data(data.utf8))
+            }
+            let result = try await self.postToGateway(service: service, stickyKey: "schema",
+                body: outcome == "plain" ? #"{"input":"hello"}"# : history)
+            XCTAssertEqual(count, expectedCount, outcome)
+            XCTAssertEqual(result.statusCode, expectedStatus, outcome)
+            if expectedStatus == 400 { XCTAssertEqual(result.body, error) }
+        }
+    }
+
+    func testOversizedOpenCodeTextReturns413AndExplicitCompactionRemainsAvailable() async throws {
+        let service = self.makeService()
+        service.updateState(accounts: [], accountUsageMode: .switchAccount, routeTarget: .compatibleProvider(
+            .init(providerID: "oc", providerLabel: "OpenCode", baseURL: "https://opencode.ai/inference/openai/v1",
+                  accountID: "test", apiKey: "test", modelID: "another-model", thirdPartyModelProvider: .openCode)
+        ))
+        MockURLProtocol.handler = { _ in
+            XCTFail("Oversized request reached the upstream")
+            throw URLError(.badServerResponse)
+        }
+        let text = String(repeating: "a", count: OpenCodeRequestBody.limit)
+        let body = #"{"input":[{"role":"user","content":"\#(text)"}]}"#
+        let failure = try await self.postToGateway(service: service, stickyKey: "large", body: body)
+        XCTAssertEqual(failure.statusCode, 413)
+        XCTAssertTrue(failure.body.contains("request_too_large"))
+        let compact = try await self.postToGateway(service: service, path: "/v1/responses/compact", stickyKey: "large", body: body)
+        XCTAssertEqual(compact.statusCode, 200)
+        XCTAssertTrue(compact.body.contains("response.compaction"))
     }
 
     func testOpenCodeResponsesConvertsCompactionItemToInstructions() async throws {
@@ -2198,7 +2256,7 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         }
 
         let encoded = Data("SUMMARY".utf8).base64EncodedString()
-        let body = #"{"model":"gpt-6.1-sol","instructions":"BASE","input":[{"type":"compaction","encrypted_content":"\#(encoded)"},{"type":"message","role":"user","content":"continue"}],"stream":true}"#
+        let body = #"{"model":"gpt-6.1-sol","instructions":"BASE","input":[{"role":"user","content":"covered"},{"type":"compaction","id":"cmp_codexbar_checkpoint","encrypted_content":"\#(encoded)"},{"type":"message","role":"user","content":"continue"}],"stream":true}"#
 
         let response = try await self.postToGateway(
             service: service,
@@ -2289,6 +2347,51 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         XCTAssertTrue(messages.contains { ($0["content"] as? String)?.contains("请重构项目") == true })
     }
 
+    func testExplicitThirdPartyCompactRecoversAfterUpstreamContextOverflow() async throws {
+        let service = self.makeService()
+        service.updateState(accounts: [], accountUsageMode: .switchAccount, routeTarget: .compatibleProvider(
+            .init(providerID: "oc", providerLabel: "OC", baseURL: "https://provider.example/v1",
+                  accountID: "acct", apiKey: "test", modelID: "deepseek-v4.1-flash", thirdPartyModelProvider: .custom)
+        ))
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/v1/chat/completions")
+            let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (response, Data(#"{"error":{"code":"context_length_exceeded"}}"#.utf8))
+        }
+        let history = String(repeating: "x", count: 50_000)
+        let result = try await self.postToGateway(service: service, path: "/v1/responses/compact", stickyKey: "full",
+            body: #"{"input":[{"role":"user","content":"original task"},{"role":"assistant","content":"\#(history)"},{"role":"user","content":"current step"}]}"#)
+        XCTAssertEqual(result.statusCode, 200)
+        let response = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.body.utf8)) as? [String: Any])
+        XCTAssertEqual(response["object"] as? String, "response.compaction")
+        let output = try XCTUnwrap(response["output"] as? [[String: Any]])
+        XCTAssertEqual(output.count, 1)
+        XCTAssertEqual(output.first?["type"] as? String, "compaction")
+        let encoded = try XCTUnwrap(output.first?["encrypted_content"] as? String)
+        let summary = try XCTUnwrap(Data(base64Encoded: encoded).flatMap { String(data: $0, encoding: .utf8) })
+        XCTAssertTrue(summary.contains("original task"))
+        XCTAssertTrue(summary.contains("current step"))
+        XCTAssertLessThan(summary.count, history.count)
+
+        // Replay precisely the checkpoint returned by the gateway, with client-retained history.
+        MockURLProtocol.handler = { request in
+            let data = try XCTUnwrap(URLProtocol.property(forKey: OpenAIAccountGatewayService.mockRequestBodyPropertyKey,
+                                                           in: request) as? Data)
+            let chat = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let messages = try XCTUnwrap(chat["messages"] as? [[String: Any]])
+            XCTAssertEqual(messages.filter { $0["role"] as? String == "user" }.compactMap { $0["content"] as? String }, ["continue"])
+            XCTAssertTrue(messages.contains { ($0["content"] as? String)?.contains(summary) == true })
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                     headerFields: ["Content-Type": "text/event-stream"])!
+            return (ok, Data("data: [DONE]\n\n".utf8))
+        }
+        let replay: [[String: Any]] = [["role": "user", "content": history]] + output + [["role": "user", "content": "continue"]]
+        let replayBody = try JSONSerialization.data(withJSONObject: ["input": replay])
+        let next = try await self.postToGateway(service: service, stickyKey: "full",
+                                                body: String(decoding: replayBody, as: UTF8.self))
+        XCTAssertEqual(next.statusCode, 200)
+    }
+
     func testThirdPartyCompactionItemBecomesSystemSummaryOnNextRequest() async throws {
         let service = self.makeService()
         service.updateState(
@@ -2325,7 +2428,7 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         }
 
         let encoded = Data("SUMMARY".utf8).base64EncodedString()
-        let body = #"{"model":"gpt-6.1-sol","input":[{"type":"compaction","encrypted_content":"\#(encoded)"},{"type":"message","role":"user","content":"继续"}],"stream":true}"#
+        let body = #"{"model":"gpt-6.1-sol","input":[{"role":"developer","content":"keep-policy"},{"role":"user","content":"covered"},{"type":"compaction","id":"cmp_codexbar_checkpoint","encrypted_content":"\#(encoded)"},{"type":"message","role":"user","content":"继续"}],"stream":true}"#
 
         _ = try await self.postToGateway(
             service: service,
@@ -2335,6 +2438,10 @@ final class OpenAIAccountGatewayServiceTests: CodexBarTestCase {
         )
 
         let messages = try XCTUnwrap(observedBody?["messages"] as? [[String: Any]])
+        let contents = messages.compactMap { $0["content"] as? String }
+        XCTAssertFalse(contents.contains("covered"))
+        XCTAssertTrue(contents.contains("keep-policy"))
+        XCTAssertTrue(contents.contains("继续"))
         XCTAssertTrue(messages.contains { message in
             message["role"] as? String == "system" &&
                 (message["content"] as? String)?.contains("Earlier conversation summary") == true &&
