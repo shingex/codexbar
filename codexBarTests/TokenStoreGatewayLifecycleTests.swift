@@ -36,6 +36,149 @@ final class TokenStoreGatewayLifecycleTests: CodexBarTestCase {
         XCTAssertEqual(sync.callCount, afterEnable)
     }
 
+    func testRemovingLastOAuthFallsBackToDirectAPIKeyWithoutCatalogRouting() throws {
+        let native = try self.makeOAuthAccount(accountID: "native", email: "native@example.test")
+        let oauthAccount = CodexBarProviderAccount.fromTokenAccount(native, existingID: native.accountId)
+        let oauth = CodexBarProvider(
+            id: "openai-oauth",
+            kind: .openAIOAuth,
+            label: "OpenAI",
+            activeAccountId: oauthAccount.id,
+            accounts: [oauthAccount]
+        )
+        let custom = self.makeCustomProvider()
+        var config = CodexBarConfig(
+            active: .init(providerId: custom.provider.id, accountId: custom.account.id),
+            openAI: .init(accountUsageMode: .hybridProvider),
+            providers: [oauth, custom.provider]
+        )
+        config.openAI.modelRoutingStyle = .catalog
+        config.openAI.modelRoutingEnabled = true
+        try self.writeConfig(config)
+        let sync = RecordingSyncService()
+        let store = TokenStore(
+            syncService: sync,
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+        let token = try XCTUnwrap(store.accounts.first)
+
+        try store.remove(token)
+
+        XCTAssertFalse(store.config.hasOAuthLoginAccount)
+        XCTAssertEqual(store.config.openAI.modelRoutingStyle, .follow)
+        XCTAssertEqual(store.config.active.providerId, custom.provider.id)
+        XCTAssertEqual(sync.lastConfig?.openAI.modelRoutingStyle, .follow)
+        XCTAssertEqual(sync.lastConfig?.hasOAuthLoginAccount, false)
+    }
+
+    func testNoOAuthIntegrationIgnoresStaleRememberedTargetAndUsesActiveAPIKey() throws {
+        let custom = self.makeCustomProvider()
+        var config = CodexBarConfig(
+            active: .init(providerId: custom.provider.id, accountId: custom.account.id),
+            providers: [custom.provider]
+        )
+        config.openAI.modelRoutingStyle = .follow
+        config.openAI.lastModelRoutingSelection = .init(providerId: "deleted", accountId: "missing")
+        try self.writeConfig(config)
+        let store = TokenStore(
+            syncService: RecordingSyncService(),
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+
+        XCTAssertNoThrow(try store.setCodexIntegrationEnabled(true))
+
+        XCTAssertTrue(store.config.openAI.modelRoutingEnabled)
+        XCTAssertEqual(store.config.active.providerId, custom.provider.id)
+        XCTAssertEqual(store.config.active.accountId, custom.account.id)
+    }
+
+    func testSettingsRouteAppliesAPIKeyTargetDirectlyWithoutOAuth() throws {
+        let custom = self.makeCustomProvider()
+        var config = CodexBarConfig(
+            active: .init(providerId: custom.provider.id, accountId: custom.account.id),
+            providers: [custom.provider]
+        )
+        config.openAI.modelRoutingStyle = .follow
+        try self.writeConfig(config)
+        let sync = RecordingSyncService()
+        let store = TokenStore(
+            syncService: sync,
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+        var draft = SettingsRouteDraft(config: store.config)
+        draft.modelRoutingEnabled = true
+        draft.target = .compatibleProvider(
+            providerID: custom.provider.id,
+            accountID: custom.account.id,
+            modelID: nil,
+            mode: .hybridProvider
+        )
+
+        XCTAssertTrue(try store.applySettingsRoute(draft))
+
+        XCTAssertTrue(store.config.openAI.modelRoutingEnabled)
+        XCTAssertEqual(store.config.active.providerId, custom.provider.id)
+        XCTAssertEqual(store.config.active.accountId, custom.account.id)
+        XCTAssertEqual(sync.lastConfig?.openAI.modelRoutingEnabled, false)
+    }
+
+    func testNoOAuthCatalogStyleFallsBackToFollowWithoutChangingTarget() throws {
+        let custom = self.makeCustomProvider()
+        var config = CodexBarConfig(
+            active: .init(providerId: custom.provider.id, accountId: custom.account.id),
+            providers: [custom.provider]
+        )
+        config.openAI.modelRoutingStyle = .catalog
+        try self.writeConfig(config)
+        let store = TokenStore(
+            syncService: RecordingSyncService(),
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+
+        XCTAssertEqual(store.config.openAI.modelRoutingStyle, .follow)
+        XCTAssertEqual(store.config.active.providerId, custom.provider.id)
+        XCTAssertEqual(store.config.active.accountId, custom.account.id)
+    }
+
+    func testCodexIntegrationConnectsAPIKeyDirectlyWithoutOAuth() throws {
+        let custom = self.makeCustomProvider()
+        var config = CodexBarConfig(
+            active: .init(providerId: custom.provider.id, accountId: custom.account.id),
+            providers: [custom.provider]
+        )
+        config.openAI.modelRoutingStyle = .follow
+        try self.writeConfig(config)
+        let sync = RecordingSyncService()
+        let store = TokenStore(
+            syncService: sync,
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+        let callsBeforeEnable = sync.callCount
+        XCTAssertTrue(store.accounts.isEmpty)
+
+        try store.setCodexIntegrationEnabled(
+            true,
+            selection: .init(providerId: custom.provider.id, accountId: custom.account.id)
+        )
+
+        XCTAssertTrue(store.config.openAI.modelRoutingEnabled)
+        XCTAssertEqual(store.config.active.providerId, custom.provider.id)
+        XCTAssertEqual(store.config.active.accountId, custom.account.id)
+        XCTAssertGreaterThan(sync.callCount, callsBeforeEnable)
+        XCTAssertEqual(sync.lastConfig?.openAI.modelRoutingEnabled, false)
+        XCTAssertEqual(sync.lastConfig?.active.providerId, custom.provider.id)
+    }
+
     func testUnifiedSwitchRemembersTargetAndAlwaysReturnsToNativeOAuth() throws {
         let native = try self.makeOAuthAccount(accountID: "native", email: "native@example.test")
         let key = CodexBarProviderAccount.fromTokenAccount(native, existingID: native.accountId)

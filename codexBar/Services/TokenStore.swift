@@ -261,13 +261,19 @@ final class TokenStore: ObservableObject {
         self.codexRunningProcessIDs = codexRunningProcessIDs
         self.openRouterGatewayLeaseSnapshot = openRouterGatewayLeaseStore.loadLease()
 
-        let initialConfig: CodexBarConfig
+        let loadedConfig: CodexBarConfig
         if let loaded = try? self.configStore.loadOrMigrate() {
-            initialConfig = loaded
+            loadedConfig = loaded
         } else {
-            initialConfig = CodexBarConfig()
+            loadedConfig = CodexBarConfig()
         }
+        // Catalog routing needs an OAuth login identity. Without one, keep the existing
+        // direct API-key configuration usable instead of blocking on a missing login.
+        let initialConfig = Self.normalizedConfigForAvailableLogin(loadedConfig)
         self.config = initialConfig
+        if initialConfig.openAI.modelRoutingStyle != loadedConfig.openAI.modelRoutingStyle {
+            try? self.configStore.save(initialConfig)
+        }
         self.lastPublishedOpenRouterSelected = self.config.activeProvider()?.kind == .openRouter
         self.hydrateOpenCodeModelCatalogs()
 
@@ -283,12 +289,24 @@ final class TokenStore: ObservableObject {
         self.seedSwitchJournalIfNeeded()
         self.refreshConfiguredProviderUsageOnStartupIfNeeded()
         self.reconcileProviderUsagePolling(refreshImmediately: true)
-        if !self.config.openAI.modelRoutingEnabled && self.config.openAI.accountUsageMode == .hybridProvider {
+        if self.hasOAuthLoginAccount,
+           !self.config.openAI.modelRoutingEnabled,
+           self.config.openAI.accountUsageMode == .hybridProvider {
             do { try self.setCodexIntegrationEnabled(true, selection: self.config.active) }
             catch { self.routingError = error.localizedDescription }
         } else {
             try? self.syncService.synchronize(config: self.config)
         }
+    }
+
+    private static func normalizedConfigForAvailableLogin(_ config: CodexBarConfig) -> CodexBarConfig {
+        guard config.hasOAuthLoginAccount == false,
+              config.openAI.modelRoutingStyle == .catalog else {
+            return config
+        }
+        var normalized = config
+        normalized.openAI.modelRoutingStyle = .follow
+        return normalized
     }
 
     var customProviders: [CodexBarProvider] {
@@ -395,6 +413,9 @@ final class TokenStore: ObservableObject {
         }
 
         self.config.normalizeOpenAIAccountOrder()
+        if self.config.hasOAuthLoginAccount == false {
+            self.config = Self.normalizedConfigForAvailableLogin(self.config)
+        }
         let shouldSyncCodex = removedWasActiveSelection ||
             (removedWasOAuthLoginAccount && self.config.openAI.accountUsageMode == .hybridProvider)
         try self.persist(syncCodex: shouldSyncCodex && self.config.activeProvider() != nil)
@@ -1453,6 +1474,18 @@ final class TokenStore: ObservableObject {
     }
 
     func applySettingsRoute(_ route: SettingsRouteDraft) throws -> Bool {
+        if self.hasOAuthLoginAccount == false {
+            if let target = route.target {
+                switch target {
+                case .compatibleProvider, .openRouter:
+                    return try self.applyDirectAPIKeyTarget(target)
+                case .openAIAccount:
+                    break
+                }
+            } else if route.modelRoutingEnabled == false {
+                return false
+            }
+        }
         var route = route
         if let target = route.target {
             switch target {
@@ -1529,6 +1562,80 @@ final class TokenStore: ObservableObject {
         }
     }
 
+    private func directAPIKeyTarget(for selection: CodexBarActiveSelection) -> SettingsRouteTarget? {
+        guard let provider = self.config.provider(id: selection.providerId),
+              provider.usesAPIKeyAuth else {
+            return nil
+        }
+        guard let accountID = provider.accounts.first(where: { $0.id == selection.accountId })?.id
+            ?? provider.activeAccountId
+            ?? provider.accounts.first?.id else {
+            return nil
+        }
+        switch provider.kind {
+        case .openRouter:
+            return .openRouter(
+                accountID: accountID,
+                modelID: provider.openRouterEffectiveModelID(forAccountID: accountID),
+                mode: .hybridProvider
+            )
+        case .openAICompatible:
+            return .compatibleProvider(
+                providerID: provider.id,
+                accountID: accountID,
+                modelID: provider.thirdPartyEffectiveModelID(forAccountID: accountID),
+                mode: .hybridProvider
+            )
+        case .openAIOAuth:
+            return nil
+        }
+    }
+
+    /// Without an OAuth login there is no hybrid gateway identity to preserve. Apply the
+    /// selected API-key target directly so Codex can use it without a login.
+    private func applyDirectAPIKeyTarget(_ target: SettingsRouteTarget) throws -> Bool {
+        let previous = self.config
+        let previousRoutingEnabled = self.config.openAI.modelRoutingEnabled
+        let directTarget = Self.target(target, mode: .hybridProvider)
+        self.config.openAI.modelRoutingEnabled = false
+        self.config.openAI.modelRoutingPreviousMode = nil
+        do {
+            let changed = try self.applySettingsRouteTarget(directTarget)
+            if changed == false {
+                try self.persist(syncCodex: true)
+            }
+            self.config.openAI.modelRoutingEnabled = true
+            try self.persist(syncCodex: false)
+            self.routingError = nil
+            return changed ||
+                previous.active != self.config.active ||
+                previousRoutingEnabled != self.config.openAI.modelRoutingEnabled
+        } catch {
+            self.config = previous
+            self.publishState()
+            throw error
+        }
+    }
+
+    private static func target(
+        _ target: SettingsRouteTarget,
+        mode: CodexBarOpenAIAccountUsageMode
+    ) -> SettingsRouteTarget {
+        switch target {
+        case .openAIAccount(let accountID, _):
+            return .openAIAccount(accountID: accountID, mode: mode)
+        case .compatibleProvider(let providerID, let accountID, let modelID, _):
+            return .compatibleProvider(
+                providerID: providerID,
+                accountID: accountID,
+                modelID: modelID,
+                mode: mode
+            )
+        case .openRouter(let accountID, let modelID, _):
+            return .openRouter(accountID: accountID, modelID: modelID, mode: mode)
+        }
+    }
+
     func selectHybridRouteTarget(providerID: String, accountID: String, modelID: String?) throws {
         if self.config.openAI.modelRoutingStyle == .catalog { throw CodexModelRoutingError.selectInCodex }
         let previous = self.config
@@ -1577,6 +1684,28 @@ final class TokenStore: ObservableObject {
     }
 
     func setCodexIntegrationEnabled(_ enabled: Bool, selection: CodexBarActiveSelection? = nil) throws {
+        if self.hasOAuthLoginAccount == false {
+            guard enabled else {
+                if self.config.openAI.modelRoutingEnabled {
+                    self.config.openAI.modelRoutingEnabled = false
+                    try self.persist(syncCodex: true)
+                }
+                return
+            }
+            let target: SettingsRouteTarget?
+            if let selection {
+                target = self.directAPIKeyTarget(for: selection)
+            } else {
+                target = self.config.openAI.lastModelRoutingSelection
+                    .flatMap { self.directAPIKeyTarget(for: $0) }
+                    ?? self.directAPIKeyTarget(for: self.config.active)
+            }
+            guard let target else {
+                throw CodexModelRoutingError.missingTarget
+            }
+            _ = try self.applyDirectAPIKeyTarget(target)
+            return
+        }
         if selection != nil && self.config.openAI.modelRoutingStyle == .catalog { throw CodexModelRoutingError.selectInCodex }
         var route = SettingsRouteDraft(config: self.config)
         route.modelRoutingEnabled = enabled
@@ -1597,6 +1726,18 @@ final class TokenStore: ObservableObject {
     }
 
     private func applyModelRoutingSettings(_ route: SettingsRouteDraft) throws -> Bool {
+        if self.hasOAuthLoginAccount == false {
+            guard let target = route.target else {
+                if route.modelRoutingEnabled { throw CodexModelRoutingError.missingTarget }
+                return false
+            }
+            switch target {
+            case .compatibleProvider, .openRouter:
+                return try self.applyDirectAPIKeyTarget(target)
+            case .openAIAccount:
+                throw CodexModelRoutingError.missingOAuth
+            }
+        }
         let previous = self.config
         var synchronized = false
         do {
@@ -2197,7 +2338,9 @@ final class TokenStore: ObservableObject {
             _ = self.absorbNewerAuthJSONIfNeeded(accountID: self.config.active.accountId)
         }
         try self.configStore.save(self.config)
-        if syncCodex && !self.config.openAI.modelRoutingEnabled {
+        // Hybrid/catalog routing is unavailable without an OAuth login, so API-key-only
+        // configurations always synchronize Codex through the direct provider path.
+        if syncCodex && (!self.config.openAI.modelRoutingEnabled || !self.hasOAuthLoginAccount) {
             try self.syncService.synchronize(config: self.config)
         }
         self.publishState()
@@ -2238,22 +2381,29 @@ final class TokenStore: ObservableObject {
     }
 
     private func pushPublishedState() {
-        do {
-            let before = try? Data(contentsOf: CodexModelRouting.catalogURL)
-            try CodexModelRouting.refreshCatalogContext(config: self.config)
-            if self.config.openAI.modelRoutingEnabled, let before,
-               before != (try? Data(contentsOf: CodexModelRouting.catalogURL)) { self.requireCodexReload() }
-        } catch {
-            AppLifecycleDiagnostics.shared.recordEvent(type: "model_catalog_refresh_failed", fields: ["error": error.localizedDescription])
+        let routingEnabled = self.config.openAI.modelRoutingEnabled && self.hasOAuthLoginAccount
+        if routingEnabled {
+            do {
+                let before = try? Data(contentsOf: CodexModelRouting.catalogURL)
+                try CodexModelRouting.refreshCatalogContext(config: self.config)
+                if let before,
+                   before != (try? Data(contentsOf: CodexModelRouting.catalogURL)) { self.requireCodexReload() }
+            } catch {
+                AppLifecycleDiagnostics.shared.recordEvent(type: "model_catalog_refresh_failed", fields: ["error": error.localizedDescription])
+            }
         }
+        self.publishGatewayState(routingEnabled: routingEnabled)
+    }
+
+    private func publishGatewayState(routingEnabled: Bool) {
         self.accounts = self.config.oauthTokenAccounts()
         let effectiveGatewayMode = self.effectiveGatewayMode
         self.openAIAccountGatewayService.updateModelRoutingState(
             accounts: self.accounts,
             accountUsageMode: effectiveGatewayMode,
             routeTarget: self.openAIAccountGatewayRouteTarget(effectiveMode: effectiveGatewayMode),
-            enabled: self.config.openAI.modelRoutingEnabled,
-            openAIModelID: self.config.openAI.modelRoutingEnabled ? (OpenAIModelStateStore().loadSnapshot()?.model ?? self.config.global.sanitizedDefaultModel) : self.config.global.sanitizedDefaultModel
+            enabled: routingEnabled,
+            openAIModelID: routingEnabled ? (OpenAIModelStateStore().loadSnapshot()?.model ?? self.config.global.sanitizedDefaultModel) : self.config.global.sanitizedDefaultModel
         )
         // Legacy experimental settings remain readable but never affect live routing.
         self.openAIAccountGatewayService.setGatewayPromptPatchConfiguration(.init())
@@ -2262,7 +2412,7 @@ final class TokenStore: ObservableObject {
             provider: self.config.openRouterProvider(),
             isActiveProvider: self.config.activeProvider()?.kind == .openRouter
         )
-        self.reconcileOpenAIAccountGatewayLifecycle(effectiveMode: effectiveGatewayMode)
+        self.reconcileOpenAIAccountGatewayLifecycle(effectiveMode: effectiveGatewayMode, routingEnabled: routingEnabled)
         self.reconcileOpenRouterGatewayLifecycle()
         self.gatewayRoutedAccountID = self.openAIAccountGatewayService.currentRoutedAccountID()
         self.lastPublishedOpenRouterSelected = self.config.activeProvider()?.kind == .openRouter
@@ -2338,15 +2488,7 @@ final class TokenStore: ObservableObject {
     }
 
     private var hasOAuthLoginAccount: Bool {
-        guard let provider = self.oauthProvider(),
-              let account = provider.activeAccount else {
-            return false
-        }
-        return account.kind == .oauthTokens &&
-            account.accessToken?.isEmpty == false &&
-            account.refreshToken?.isEmpty == false &&
-            account.idToken?.isEmpty == false &&
-            account.openAIAccountId?.isEmpty == false
+        self.config.hasOAuthLoginAccount
     }
 
     private var effectiveGatewayMode: CodexBarOpenAIAccountUsageMode {
@@ -2366,9 +2508,10 @@ final class TokenStore: ObservableObject {
     }
 
     private func reconcileOpenAIAccountGatewayLifecycle(
-        effectiveMode: CodexBarOpenAIAccountUsageMode
+        effectiveMode: CodexBarOpenAIAccountUsageMode,
+        routingEnabled: Bool
     ) {
-        if self.config.openAI.modelRoutingEnabled || self.openAIAccountGatewayRouteTarget(effectiveMode: effectiveMode).requiresListener {
+        if routingEnabled || self.openAIAccountGatewayRouteTarget(effectiveMode: effectiveMode).requiresListener {
             self.openAIAccountGatewayService.startIfNeeded()
         } else {
             self.openAIAccountGatewayService.stop()

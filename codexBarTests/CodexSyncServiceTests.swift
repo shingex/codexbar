@@ -1070,6 +1070,45 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         XCTAssertFalse(tomlText.contains(OpenRouterGatewayConfiguration.baseURLString))
     }
 
+    func testSynchronizeWritesDirectAPIKeyConfigWithoutOAuthWhenRoutingFlagIsSet() throws {
+        try CodexPaths.ensureDirectories()
+        let account = CodexBarProviderAccount(
+            id: "acct_key_only",
+            kind: .apiKey,
+            label: "Key Only",
+            apiKey: "sk-key-only"
+        )
+        let provider = CodexBarProvider(
+            id: "key-only",
+            kind: .openAICompatible,
+            label: "Key Only",
+            baseURL: "https://key-only.example/v1",
+            defaultModel: "key-only-model",
+            activeAccountId: account.id,
+            accounts: [account]
+        )
+        var config = CodexBarConfig(
+            active: CodexBarActiveSelection(providerId: provider.id, accountId: account.id),
+            openAI: CodexBarOpenAISettings(accountUsageMode: .hybridProvider),
+            providers: [provider]
+        )
+        config.openAI.modelRoutingEnabled = true
+        config.openAI.modelRoutingStyle = .follow
+
+        XCTAssertFalse(config.hasOAuthLoginAccount)
+        try CodexSyncService().synchronize(config: config)
+
+        let authObject = try self.readAuthJSON()
+        XCTAssertEqual(authObject["OPENAI_API_KEY"] as? String, "sk-key-only")
+        XCTAssertNil(authObject["tokens"])
+
+        let tomlText = try String(contentsOf: CodexPaths.configTomlURL, encoding: .utf8)
+        XCTAssertTrue(tomlText.contains(#"model_provider = "openai""#))
+        XCTAssertTrue(tomlText.contains(#"model = "key-only-model""#))
+        XCTAssertTrue(tomlText.contains(#"openai_base_url = "https://key-only.example/v1""#))
+        XCTAssertFalse(tomlText.contains("model_catalog_json"))
+    }
+
     func testHistoryProviderMergeCollectsLegacyProviderIDsFromActiveAndBlocks() {
         let service = CodexHistoryProviderMergeService()
         let providerIDs = service.providerIDsToMerge(

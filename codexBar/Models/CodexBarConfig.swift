@@ -1853,6 +1853,20 @@ struct CodexBarConfig: Codable {
             provider.accounts.isEmpty == false
         }
     }
+
+    /// `true` only when the active OpenAI provider has a complete OAuth login identity.
+    /// API-key providers and partially imported OAuth records do not qualify.
+    var hasOAuthLoginAccount: Bool {
+        guard let provider = self.oauthProvider(),
+              let account = provider.activeAccount else {
+            return false
+        }
+        return account.kind == .oauthTokens &&
+            account.accessToken?.isEmpty == false &&
+            account.refreshToken?.isEmpty == false &&
+            account.idToken?.isEmpty == false &&
+            account.openAIAccountId?.isEmpty == false
+    }
 }
 
 extension CodexBarConfig {

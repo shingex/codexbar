@@ -107,13 +107,16 @@ struct CodexSyncService: CodexSynchronizing {
     }
 
     func synchronize(config: CodexBarConfig) throws {
-        if config.openAI.modelRoutingEnabled {
+        let oauthLogin = self.oauthLoginAccount(in: config)
+        // Catalog/hybrid routing needs an OAuth login identity. An API-key-only
+        // configuration must still be written through the direct provider path.
+        if config.openAI.modelRoutingEnabled, oauthLogin != nil {
             try self.synchronizeModelRouting(config: config)
             return
         }
         if self.readData(CodexModelRouting.syncStateURL) != nil {
             try self.restoreModelRouting(config: config)
-            return
+            if oauthLogin != nil { return }
         }
         guard let provider = config.activeProvider() else { throw CodexSyncError.missingActiveProvider }
         guard let account = config.activeAccount() else { throw CodexSyncError.missingActiveAccount }
@@ -122,7 +125,6 @@ struct CodexSyncService: CodexSynchronizing {
             account: account,
             usageMode: config.openAI.accountUsageMode
         )
-        let oauthLogin = self.oauthLoginAccount(in: config)
         let shouldUseOAuthLoginAuth = provider.kind == .openAIOAuth ||
             config.openAI.accountUsageMode == .hybridProvider
         let authProvider = oauthLogin?.provider ?? provider
