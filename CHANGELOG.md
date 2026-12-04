@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2.0.2 / Build 365
+
+- 拆除必须登录 Codex 的限制：未配置 OAuth 账号时直接使用 API Key 直连，已配置 OAuth 的账号保持原有行为。
+- 不新增模式开关或额外选项。
+
 ## 2.0.1 / Build 354
 
 - 统一兼容 Provider、OpenRouter 和 OpenCode 的模型选择界面。每个 API Key 独立保存默认模型和已选模型，新增或编辑 Key 时须指定默认模型。
