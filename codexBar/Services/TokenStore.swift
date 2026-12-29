@@ -447,17 +447,13 @@ final class TokenStore: ObservableObject {
         forced: Bool = false,
         protectedByManualGrace: Bool = false
     ) throws {
-        if self.config.openAI.modelRoutingEnabled && self.config.openAI.modelRoutingStyle == .catalog {
+        if self.config.openAI.modelRoutingEnabled {
             var route = SettingsRouteDraft(config: self.config)
             route.target = .openAIAccount(accountID: account.accountId, mode: .hybridProvider)
             _ = try self.applySettingsRoute(route)
             return
         }
-        if self.config.openAI.modelRoutingEnabled, let provider = self.oauthProvider() {
-            try self.selectHybridRouteTarget(providerID: provider.id, accountID: account.accountId, modelID: nil)
-            return
-        }
-        _ = try self.reconcileAuthJSONIfNeeded(accountID: account.accountId)
+        _ = try self.reconcileAuthJSONIfNeeded()
         let previousAccountID = self.activeAccount()?.accountId
         _ = try self.config.activateOAuthAccount(accountID: account.accountId)
         self.config.openAI.accountUsageMode = accountUsageMode
@@ -1493,15 +1489,22 @@ final class TokenStore: ObservableObject {
             case .openAIAccount: break
             }
         }
-        if route.modelRoutingEnabled || self.config.openAI.modelRoutingEnabled || route.style != self.config.openAI.modelRoutingStyle {
+        if route.modelRoutingEnabled || self.config.openAI.modelRoutingEnabled {
             return try self.applyModelRoutingSettings(route)
+        }
+        var styleChanged = false
+        if route.style != self.config.openAI.modelRoutingStyle {
+            self.config.openAI.modelRoutingStyle = route.style
+            try self.configStore.save(self.config)
+            self.publishState()
+            styleChanged = true
         }
         var targetApplied = false
         if let target = route.target {
             targetApplied = try self.applySettingsRouteTarget(target)
         }
 
-        return targetApplied
+        return styleChanged || targetApplied
     }
 
     func applySettingsRouteTarget(_ target: SettingsRouteTarget) throws -> Bool {
@@ -1750,11 +1753,8 @@ final class TokenStore: ObservableObject {
             if route.modelRoutingEnabled {
                 if let target = route.target {
                     switch target {
-                    case .openAIAccount(let id, _) where route.style == .catalog:
-                        _ = try self.config.activateOAuthAccount(accountID: id)
                     case .openAIAccount(let id, _):
-                        guard let provider = self.oauthProvider() else { throw CodexModelRoutingError.missingOAuth }
-                        try self.setHybridRouteTarget(providerID: provider.id, accountID: id, modelID: nil)
+                        _ = try self.config.activateOAuthAccount(accountID: id)
                     case .compatibleProvider(let provider, let id, let model, _):
                         try self.setHybridRouteTarget(providerID: provider, accountID: id, modelID: model)
                     case .openRouter(let id, let model, _):
@@ -1772,19 +1772,25 @@ final class TokenStore: ObservableObject {
                 self.config.openAI.lastModelRoutingSelection = self.config.active
             } else {
                 if previous.openAI.modelRoutingEnabled { self.config.openAI.lastModelRoutingSelection = previous.active }
-                guard let oauth = self.oauthProvider(), let id = oauth.activeAccount?.id else { throw CodexModelRoutingError.missingOAuth }
-                self.config.active = .init(providerId: oauth.id, accountId: id)
+                if case .openAIAccount(let id, _) = route.target {
+                    _ = try self.config.activateOAuthAccount(accountID: id)
+                } else {
+                    guard let oauth = self.oauthProvider(), let id = oauth.activeAccount?.id else { throw CodexModelRoutingError.missingOAuth }
+                    self.config.active = .init(providerId: oauth.id, accountId: id)
+                }
                 self.config.openAI.accountUsageMode = .switchAccount
             }
             self.config.openAI.modelRoutingPreviousMode = nil
             self.config.openAI.modelRoutingEnabled = route.modelRoutingEnabled
+            let switchesOAuthLogin = previous.oauthProvider()?.activeAccountId != self.config.oauthProvider()?.activeAccountId
+            if switchesOAuthLogin {
+                _ = self.absorbNewerAuthJSONIfNeeded()
+            }
             if previous.openAI.modelRoutingEnabled != route.modelRoutingEnabled || previous.openAI.modelRoutingStyle != route.style ||
                 (!route.modelRoutingEnabled && previous.active != self.config.active) {
                 try self.syncService.synchronize(config: self.config)
                 synchronized = true
             }
-            let switchesOAuthLogin = route.modelRoutingEnabled && route.style == .catalog &&
-                previous.oauthProvider()?.activeAccountId != self.config.oauthProvider()?.activeAccountId
             if switchesOAuthLogin {
                 try self.syncService.switchOAuthLogin(config: self.config) {
                     try self.configStore.save(self.config)

@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class TokenStoreGatewayLifecycleTests: CodexBarTestCase {
-    func testModelRoutingHotSwitchKeepsOfficialLoginAndDoesNotResynchronizeCodex() throws {
+    func testModelRoutingHotSwitchUpdatesOAuthLoginOnlyWhenSwitchingAccounts() throws {
         let native = try self.makeOAuthAccount(accountID: "native", email: "native@example.test")
         let selected = try self.makeOAuthAccount(accountID: "selected", email: "selected@example.test")
         let first = CodexBarProviderAccount.fromTokenAccount(native, existingID: native.accountId)
@@ -19,21 +19,121 @@ final class TokenStoreGatewayLifecycleTests: CodexBarTestCase {
         var draft = SettingsRouteDraft(config: store.config)
         draft.style = .follow
         draft.modelRoutingEnabled = true
-        draft.target = .openAIAccount(accountID: second.id, mode: .switchAccount)
+        draft.target = .openAIAccount(accountID: first.id, mode: .hybridProvider)
         XCTAssertTrue(try store.applySettingsRoute(draft))
         let afterEnable = sync.callCount
+        XCTAssertEqual(sync.switchOAuthLoginCallCount, 0)
         XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, first.id)
+
+        // Switching to a third-party provider and back to the same OAuth account hot-switches without resyncing Codex.
         try store.activateCustomProvider(providerID: vendor.provider.id, accountID: vendor.account.id, modelID: "deepseek-v4-pro")
         XCTAssertEqual(sync.callCount, afterEnable)
+        XCTAssertEqual(sync.switchOAuthLoginCallCount, 0)
         XCTAssertEqual(store.config.active.providerId, vendor.provider.id)
         XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, first.id)
         try store.updateThirdPartySelectedModel("deepseek-chat", providerID: vendor.provider.id, accountID: vendor.account.id)
         XCTAssertEqual(sync.callCount, afterEnable)
+        XCTAssertEqual(sync.switchOAuthLoginCallCount, 0)
+        try store.activate(native)
+        XCTAssertEqual(sync.callCount, afterEnable)
+        XCTAssertEqual(sync.switchOAuthLoginCallCount, 0)
+
+        // Explicitly switching to a different OAuth account updates OAuth login credentials without rewriting routing.
+        store.codexReloadRequired = false
         try store.activate(selected)
         XCTAssertNil(MenuPanelTarget.resolve(config: store.config)?.modelID)
         XCTAssertEqual(MenuPanelPresentation.activeResource(config: store.config), .account(providerID: oauth.id, accountID: second.id))
-        XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, first.id)
+        XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, second.id)
         XCTAssertEqual(sync.callCount, afterEnable)
+        XCTAssertEqual(sync.switchOAuthLoginCallCount, 1)
+        XCTAssertEqual(sync.lastOAuthLoginConfig?.oauthProvider()?.activeAccountId, second.id)
+        XCTAssertTrue(store.codexReloadRequired)
+
+        // Turning off integration keeps the newly selected OAuth account instead of reverting to the old one.
+        try store.setCodexIntegrationEnabled(false)
+        XCTAssertEqual(store.config.active.providerId, oauth.id)
+        XCTAssertEqual(store.config.active.accountId, second.id)
+        XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, second.id)
+    }
+
+    func testFollowStyleOAuthSwitchUpdatesAuthJSONWithoutRewritingRoutingAndAbsorbsRefreshedPreviousToken() throws {
+        let first = try self.makeOAuthAccount(accountID: "acct-first", email: "first@example.test")
+        let second = try self.makeOAuthAccount(accountID: "acct-second", email: "second@example.test")
+        let firstStored = CodexBarProviderAccount.fromTokenAccount(first, existingID: first.accountId)
+        let secondStored = CodexBarProviderAccount.fromTokenAccount(second, existingID: second.accountId)
+        let oauth = CodexBarProvider(id: "openai-oauth", kind: .openAIOAuth, label: "OpenAI", activeAccountId: firstStored.id, accounts: [firstStored, secondStored])
+        var initial = CodexBarConfig(
+            active: .init(providerId: oauth.id, accountId: firstStored.id),
+            openAI: .init(accountUsageMode: .hybridProvider),
+            providers: [oauth]
+        )
+        initial.openAI.modelRoutingEnabled = true
+        initial.openAI.modelRoutingStyle = .follow
+        try self.writeConfig(initial)
+
+        let originalToml = Data("model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:1456/v1\"\n".utf8)
+        let refreshedDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let refreshedFirstAuth = Data("""
+        {"auth_mode":"chatgpt","last_refresh":"\(refreshedDate)","tokens":{"access_token":"refreshed-first-access","refresh_token":"refreshed-first-refresh","id_token":"\(first.idToken)","account_id":"\(first.openAIAccountId)"}}
+        """.utf8)
+        try CodexPaths.writeSecureFile(originalToml, to: CodexPaths.configTomlURL)
+        try CodexPaths.writeSecureFile(refreshedFirstAuth, to: CodexPaths.authURL)
+
+        let store = TokenStore(
+            syncService: CodexSyncService(),
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+
+        var route = SettingsRouteDraft(config: store.config)
+        route.target = .openAIAccount(accountID: second.accountId, mode: .hybridProvider)
+        XCTAssertTrue(try store.applySettingsRoute(route))
+
+        let updatedAuth = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: CodexPaths.authURL)) as? [String: Any])
+        let updatedTokens = try XCTUnwrap(updatedAuth["tokens"] as? [String: Any])
+        XCTAssertEqual(updatedTokens["account_id"] as? String, second.openAIAccountId)
+        XCTAssertEqual(updatedTokens["access_token"] as? String, second.accessToken)
+        XCTAssertEqual(try Data(contentsOf: CodexPaths.configTomlURL), originalToml)
+        XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, second.accountId)
+        XCTAssertEqual(
+            store.config.oauthProvider()?.accounts.first(where: { $0.id == first.accountId })?.accessToken,
+            "refreshed-first-access"
+        )
+    }
+
+    func testDisconnectedStyleChangeStillAppliesOAuthAccountSwitch() throws {
+        let first = try self.makeOAuthAccount(accountID: "acct-first", email: "first@example.test")
+        let second = try self.makeOAuthAccount(accountID: "acct-second", email: "second@example.test")
+        let firstStored = CodexBarProviderAccount.fromTokenAccount(first, existingID: first.accountId)
+        let secondStored = CodexBarProviderAccount.fromTokenAccount(second, existingID: second.accountId)
+        let oauth = CodexBarProvider(id: "openai-oauth", kind: .openAIOAuth, label: "OpenAI", activeAccountId: firstStored.id, accounts: [firstStored, secondStored])
+        var initial = CodexBarConfig(
+            active: .init(providerId: oauth.id, accountId: firstStored.id),
+            providers: [oauth]
+        )
+        initial.openAI.modelRoutingEnabled = false
+        initial.openAI.modelRoutingStyle = .follow
+        try self.writeConfig(initial)
+
+        let sync = RecordingSyncService()
+        let store = TokenStore(
+            syncService: sync,
+            openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
+            openRouterGatewayService: OpenRouterGatewayControllerSpy(),
+            codexRunningProcessIDs: { [] }
+        )
+        let callsBefore = sync.callCount
+
+        var route = SettingsRouteDraft(config: store.config)
+        route.style = .catalog
+        route.target = .openAIAccount(accountID: second.accountId, mode: .switchAccount)
+        XCTAssertTrue(try store.applySettingsRoute(route))
+
+        XCTAssertEqual(store.config.openAI.modelRoutingStyle, .catalog)
+        XCTAssertEqual(store.config.active.accountId, second.accountId)
+        XCTAssertEqual(store.config.oauthProvider()?.activeAccountId, second.accountId)
+        XCTAssertGreaterThan(sync.callCount, callsBefore)
     }
 
     func testRemovingLastOAuthFallsBackToDirectAPIKeyWithoutCatalogRouting() throws {
@@ -927,10 +1027,18 @@ private final class OpenRouterGatewayLeaseStoreSpy: OpenRouterGatewayLeaseStorin
 private final class RecordingSyncService: CodexSynchronizing {
     private(set) var callCount = 0
     private(set) var lastConfig: CodexBarConfig?
+    private(set) var switchOAuthLoginCallCount = 0
+    private(set) var lastOAuthLoginConfig: CodexBarConfig?
 
     func synchronize(config: CodexBarConfig) throws {
         self.callCount += 1
         self.lastConfig = config
+    }
+
+    func switchOAuthLogin(config: CodexBarConfig, persistSelection: () throws -> Void) throws {
+        self.switchOAuthLoginCallCount += 1
+        self.lastOAuthLoginConfig = config
+        try persistSelection()
     }
 }
 

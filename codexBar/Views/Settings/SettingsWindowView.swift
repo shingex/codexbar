@@ -1695,13 +1695,21 @@ private struct SettingsGettingStartedOpenAISection: View {
     }
 
     private func rowState(for account: TokenAccount) -> OpenAIAccountRowState {
-        OpenAIAccountPresentation.rowState(
+        let isSelectedInDraft: Bool
+        if case .openAIAccount(let selectedID, _) = self.coordinator.draft.route.target {
+            isSelectedInDraft = selectedID == account.accountId
+        } else if self.coordinator.draft.route.modelRoutingEnabled && self.coordinator.draft.route.style == .catalog {
+            isSelectedInDraft = MenuPanelPresentation.selectedOAuthAccountID(config: self.store.config) == account.accountId
+        } else {
+            isSelectedInDraft = false
+        }
+        return OpenAIAccountPresentation.rowState(
             for: account,
             summary: OpenAIRunningThreadAttribution.Summary.empty,
             accountUsageMode: self.coordinator.draft.route.modelRoutingEnabled ? .hybridProvider : .switchAccount,
             isOAuthProviderActive: self.store.config.activeProvider()?.kind == .openAIOAuth,
             allowsSwitch: self.store.accounts.count > 1,
-            isCurrentAccount: MenuPanelPresentation.selectedOAuthAccountID(config: self.store.config) == account.accountId
+            isCurrentAccount: isSelectedInDraft
         )
     }
 
